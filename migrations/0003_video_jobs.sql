@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, replicate_id TEXT NOT NULL UNIQUE, prompt TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'starting', output_url TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS video_jobs_user_created ON video_jobs(user_id, created_at DESC);
