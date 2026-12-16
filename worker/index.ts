@@ -4,6 +4,7 @@ export interface Env {
   FILES: R2Bucket;
   ASSETS: Fetcher;
   TAVILY_API_KEY?: string;
+  REPLICATE_API_TOKEN?: string;
 }
 type User = { id: string; email: string };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -226,6 +227,58 @@ async function route(req: Request, env: Env): Promise<Response> {
       await env.FILES.put(key,Uint8Array.from(atob(data),c=>c.charCodeAt(0)),{httpMetadata:{contentType:"image/jpeg"}});
       return json({url:"/api/files/"+encodeURIComponent(key)});
     } catch(e) { if (isAiContentFilterError(e)) return contentFilterResponse(); console.error("KVARA image generation failed", aiErrorText(e)); return json({error:"Image generation failed. Please try again with a different prompt.",code:"AI_PROVIDER_ERROR",retryable:true},502); }
+  }
+  if(path==="/api/video" && method==="POST") {
+    if (!env.REPLICATE_API_TOKEN) return json({error:"Video generation is not configured. Add the Replicate API token to this Worker."},503);
+    const b=await body(req), prompt=String(b.prompt||"").trim().slice(0,3000), image=typeof b.image==="string"?b.image:"";
+    if(!prompt) return json({error:"Enter a video description."},400);
+    if(image && (!/^data:image\/(png|jpeg|webp);base64,/i.test(image) || image.length>7*1024*1024)) return json({error:"Use a PNG, JPEG, or WebP image smaller than 5 MB."},400);
+    try {
+      const input:Record<string,unknown>={prompt,prompt_upsampling:false};
+      if(image) input.image=image;
+      const upstream=await fetch("https://api.replicate.com/v1/models/prunaai/p-video/predictions",{
+        method:"POST",
+        headers:{"Authorization":"Bearer "+env.REPLICATE_API_TOKEN,"Content-Type":"application/json","Prefer":"wait=1"},
+        body:JSON.stringify({input})
+      });
+      const prediction=await upstream.json() as any;
+      if(!upstream.ok || !prediction.id) {
+        console.error("Replicate video create failed",upstream.status);
+        return json({error:"Replicate could not start video generation. Check the model availability and account credits."},502);
+      }
+      const jobId=id(), status=String(prediction.status||"starting");
+      const output=prediction.output;
+      const videoUrl=typeof output==="string"?output:Array.isArray(output)?output.find((v:any)=>typeof v==="string"&&/^https:\/\//.test(v))||null:typeof output?.url==="string"?output.url:typeof output?.video==="string"?output.video:null;
+      await env.DB.prepare("INSERT INTO video_jobs(id,user_id,replicate_id,prompt,status,output_url) VALUES(?,?,?,?,?,?)").bind(jobId,user!.id,String(prediction.id),prompt,status,videoUrl).run();
+      return json({id:jobId,status,videoUrl});
+    } catch(error) {
+      console.error("KVARA video generation failed",aiErrorText(error));
+      return json({error:"Video generation could not be started. Please try again."},502);
+    }
+  }
+  if(path==="/api/videos" && method==="GET") {
+    const {results}=await env.DB.prepare("SELECT id,prompt,status,output_url AS videoUrl,error,created_at AS createdAt FROM video_jobs WHERE user_id=? ORDER BY created_at DESC LIMIT 20").bind(user!.id).all();
+    return json({videos:results||[]});
+  }
+  const videoMatch=path.match(/^\/api\/video\/([a-f0-9-]+)$/i);
+  if(videoMatch && method==="GET") {
+    const job=await env.DB.prepare("SELECT id,replicate_id,status,output_url,error FROM video_jobs WHERE id=? AND user_id=?").bind(videoMatch[1],user!.id).first<{id:string,replicate_id:string,status:string,output_url:string|null,error:string|null}>();
+    if(!job) return json({error:"Video job not found."},404);
+    if(job.status==="succeeded" || job.status==="failed" || job.status==="canceled") return json({id:job.id,status:job.status,videoUrl:job.output_url,error:job.error});
+    if(!env.REPLICATE_API_TOKEN) return json({error:"Video generation is not configured."},503);
+    try {
+      const upstream=await fetch("https://api.replicate.com/v1/predictions/"+encodeURIComponent(job.replicate_id),{headers:{"Authorization":"Bearer "+env.REPLICATE_API_TOKEN}});
+      const prediction=await upstream.json() as any;
+      if(!upstream.ok) return json({error:"Could not check video generation status."},502);
+      const status=String(prediction.status||job.status), output=prediction.output;
+      const videoUrl=typeof output==="string"?output:Array.isArray(output)?output.find((v:any)=>typeof v==="string"&&/^https:\/\//.test(v))||null:typeof output?.url==="string"?output.url:typeof output?.video==="string"?output.video:null;
+      const error=status==="failed"||status==="canceled"?(String(prediction.error||"Video generation failed.").slice(0,300)):null;
+      await env.DB.prepare("UPDATE video_jobs SET status=?,output_url=COALESCE(?,output_url),error=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(status,videoUrl,error,job.id,user!.id).run();
+      return json({id:job.id,status,videoUrl:videoUrl||job.output_url,error});
+    } catch(error) {
+      console.error("KVARA video status check failed",aiErrorText(error));
+      return json({error:"Could not check video generation status. Please retry."},502);
+    }
   }
   if(path==="/api/files" && method==="GET") {
     const listed=await env.FILES.list({prefix:"uploads/"+user!.id+"/",limit:100});
