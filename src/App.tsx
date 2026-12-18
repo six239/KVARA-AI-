@@ -116,6 +116,8 @@ function VideoStudio(){
  const [duration,setDuration]=useState(8);
  const [resolution,setResolution]=useState("1280x720");
  const [generateAudio,setGenerateAudio]=useState(true);
+ const [billingApproved,setBillingApproved]=useState(false);
+ const estimatedCost=(duration*(resolution==="1280x720"?0.09:0.15)).toFixed(2);
  const [busy,setBusy]=useState(false);
  const [progress,setProgress]=useState(0);
  const [status,setStatus]=useState("");
@@ -160,7 +162,9 @@ function VideoStudio(){
    <label className="video-resolution">Resolution<select value={resolution} onChange={e=>setResolution(e.target.value)} disabled={busy}><option value="1280x720">720p · lower cost</option><option value="1920x1080">1080p · higher detail</option></select></label>
   </div>
   <label className="video-audio"><input type="checkbox" checked={generateAudio} onChange={e=>setGenerateAudio(e.target.checked)} disabled={busy}/> Generate synchronized audio</label>
-  <button className="primary video-create" onClick={create} disabled={busy||(mode==="text"?!prompt.trim():!sourceFile)}>{busy?<><Loader2 className="spin"/> {status||"Generating..."}</>:"Generate video"}</button>
+  <p className="video-cost-note">Estimated model cost: about ${estimatedCost} per video. The account owner should approve paid usage first.</p>
+  <label className="video-audio"><input type="checkbox" checked={billingApproved} onChange={e=>setBillingApproved(e.target.checked)} disabled={busy}/> I have the account owner’s permission to use paid video generation</label>
+  <button className="primary video-create" onClick={create} disabled={busy||!billingApproved||(mode==="text"?!prompt.trim():!sourceFile)}>{busy?<><Loader2 className="spin"/> {status||"Generating..."}</>:"Generate video"}</button>
   {busy&&<div className="video-progress"><div><span>{status}</span><b>Rendering</b></div><div className="video-progress-track"><i style={{width:progress+"%"}}/></div></div>}
   {error&&<p className="error">{error}</p>}
   {videoUrl&&<div className="video-result"><video src={videoUrl} controls playsInline/><div className="video-result-actions"><span>MP4 · {duration}s · {resolution==="1280x720"?"720p":"1080p"}</span><button className="primary" onClick={()=>download(videoUrl,"kvara-ai-ltx-video.mp4")}><Download size={16}/> Download video</button></div></div>}
