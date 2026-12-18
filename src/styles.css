@@ -177,3 +177,23 @@ header{height:52px;flex-shrink:0;padding:0 16px;gap:10px;font-size:13px}
 .settings-group input[type=checkbox]{accent-color:#10b9a5}
 .theme-light .customize-connection{border-color:#ddd4e9}
 @media(max-width:650px){.customize-connection{grid-template-columns:1fr auto}}
+
+
+/* LTX-2.5 Video Studio controls and generation history */
+.video-controls{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,.65fr);gap:16px;width:100%;align-items:end}
+.video-resolution{display:grid;gap:9px;color:#d8cde8;font-size:13px}
+.video-resolution select{width:100%;min-width:0;padding:10px 12px;border:1px solid #493b60;border-radius:10px;background:#15111f;color:#fff}
+.video-audio{display:flex;align-items:center;gap:9px;color:#cfc5dc;font-size:13px}
+.video-audio input{width:17px;height:17px;accent-color:#a47aff}
+.video-history{display:grid;gap:12px;width:100%;margin-top:10px;text-align:left}
+.video-history h3{margin:0;font:600 16px 'Space Grotesk'}
+.video-history-item{display:grid;gap:9px;padding:12px;border:1px solid #3b304d;border-radius:12px;background:#15111f;min-width:0}
+.video-history-meta{display:grid;gap:4px;min-width:0}
+.video-history-meta b{font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.video-history-meta small{color:#a49ab5;font-size:10px}
+.video-history-item video{display:block;width:100%;max-height:300px;background:#050407;border-radius:8px}
+.theme-light .video-resolution{color:#241a33}
+.theme-light .video-resolution select{background:#fff;color:#241a33;border-color:#ddd4e9}
+.theme-light .video-audio{color:#5b5069}
+.theme-light .video-history-item{background:#fff;border-color:#ddd4e9}
+@media(max-width:600px){.video-controls{grid-template-columns:1fr}.video-history-item video{max-height:220px}}
