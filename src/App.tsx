@@ -114,141 +114,62 @@ function VideoStudio(){
  const [prompt,setPrompt]=useState("");
  const [sourceFile,setSourceFile]=useState<File|null>(null);
  const [duration,setDuration]=useState(8);
+ const [resolution,setResolution]=useState("1280x720");
+ const [generateAudio,setGenerateAudio]=useState(true);
+ const [billingApproved,setBillingApproved]=useState(false);
+ const estimatedCost=(duration*(resolution==="1280x720"?0.09:0.15)).toFixed(2);
  const [busy,setBusy]=useState(false);
  const [progress,setProgress]=useState(0);
  const [status,setStatus]=useState("");
  const [error,setError]=useState("");
  const [videoUrl,setVideoUrl]=useState("");
- const [videoType,setVideoType]=useState("");
- const canvasRef=useRef<HTMLCanvasElement|null>(null);
- useEffect(()=>()=>{if(videoUrl)URL.revokeObjectURL(videoUrl);},[videoUrl]);
- const loadImage=(src:string)=>new Promise<HTMLImageElement>((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(new Error("An image could not be loaded."));img.src=src;});
- const renderVideo=async(images:HTMLImageElement[],caption:string)=>{
-  const canvas=canvasRef.current;
-  if(!canvas)throw new Error("The video renderer is unavailable. Reload the page and try again.");
-  // Keep mobile rendering lightweight so Android does not stall while drawing.
-  const width=640,height=360,fps=12;
-  canvas.width=width;canvas.height=height;
-  const ctx=canvas.getContext("2d",{alpha:false});
-  if(!ctx)throw new Error("Your browser does not support canvas video rendering.");
-  if(typeof MediaRecorder==="undefined"||typeof canvas.captureStream!=="function")throw new Error("Video export is not supported in this browser. Try the latest Chrome on Android.");
-  const mime=["video/webm;codecs=vp8","video/webm;codecs=vp9","video/webm"].find(t=>MediaRecorder.isTypeSupported(t));
-  if(!mime)throw new Error("This browser cannot export WebM video.");
-  const stream=canvas.captureStream(fps);
-  let recorder:MediaRecorder;
-  try{recorder=new MediaRecorder(stream,{mimeType:mime});}
-  catch{stream.getTracks().forEach(t=>t.stop());throw new Error("Android could not start the video recorder. Update Chrome and try again.");}
-  const chunks:BlobPart[]=[];
-  let recorderError:Error|null=null;
-  const completed=new Promise<Blob>((resolve,reject)=>{
-   recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
-   recorder.onerror=()=>{recorderError=new Error("The browser failed while recording the video.");};
-   recorder.onstop=()=>recorderError?reject(recorderError):resolve(new Blob(chunks,{type:mime}));
-  });
-  const paint=(img:HTMLImageElement,p:number,alpha:number)=>{
-   ctx.save();ctx.globalAlpha=alpha;
-   const scale=Math.max(width/img.width,height/img.height)*(1.025+0.10*p);
-   const dw=img.width*scale,dh=img.height*scale,drift=(p-.5)*18;
-   ctx.drawImage(img,(width-dw)/2+drift,(height-dh)/2-drift/2,dw,dh);
-   ctx.restore();
-  };
-  const draw=(elapsed:number)=>{
-   ctx.fillStyle="#080611";ctx.fillRect(0,0,width,height);
-   const segment=duration*1000/images.length;
-   const index=Math.min(images.length-1,Math.floor(elapsed/segment));
-   const local=Math.min(1,(elapsed-index*segment)/segment);
-   paint(images[index],local,1);
-   const remaining=segment-(elapsed%segment);
-   if(images.length>1&&remaining<550)paint(images[(index+1)%images.length],0,Math.max(0,1-remaining/550));
-   const gradient=ctx.createLinearGradient(0,height-110,0,height);
-   gradient.addColorStop(0,"rgba(0,0,0,0)");gradient.addColorStop(1,"rgba(0,0,0,.78)");
-   ctx.fillStyle=gradient;ctx.fillRect(0,height-110,width,110);
-   ctx.fillStyle="#fff";ctx.font="600 22px Arial";ctx.textAlign="left";ctx.fillText("KVARA AI",30,height-42);
-   ctx.font="15px Arial";ctx.fillStyle="rgba(255,255,255,.85)";
-   const label=caption.length>68?caption.slice(0,65)+"...":caption;
-   ctx.fillText(label,30,height-18);
-  };
-  let interval=0,watchdog=0;
-  try{
-   draw(0);
-   recorder.start(500);
-   const start=performance.now();
-   await new Promise<void>((resolve,reject)=>{
-    let stopped=false;
-    const stop=(err?:Error)=>{
-     if(stopped)return;stopped=true;
-     window.clearInterval(interval);window.clearTimeout(watchdog);
-     try{if(recorder.state!=="inactive")recorder.stop();}catch(e){reject(e);return;}
-     if(err)reject(err);else resolve();
-    };
-    interval=window.setInterval(()=>{
-     try{
-      const elapsed=Math.min(duration*1000,performance.now()-start);
-      draw(elapsed);
-      setProgress(Math.min(99,27+Math.floor(elapsed/(duration*1000)*72)));
-      if(elapsed>=duration*1000)stop();
-     }catch(e){stop(e instanceof Error?e:new Error("Video rendering failed."));}
-    },1000/fps);
-    watchdog=window.setTimeout(()=>stop(new Error("Video rendering timed out. Keep this page open and try a shorter video.")),duration*1000+25000);
-   });
-   const blob=await completed;
-   if(!blob.size)throw new Error("The browser exported an empty video. Try a shorter duration.");
-   return {blob,mime};
-  }finally{
-   window.clearInterval(interval);window.clearTimeout(watchdog);
-   if(recorder.state!=="inactive"){try{recorder.stop();}catch{}}
-   stream.getTracks().forEach(track=>track.stop());
-  }
- };
+ const [videos,setVideos]=useState<any[]>([]);
+ const loadVideos=async()=>{try{const d=await api("/api/videos");setVideos(d.videos||[]);}catch{}};
+ useEffect(()=>{loadVideos();},[]);
+ const fileToDataUrl=(file:File)=>new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error("The selected image could not be read."));reader.onload=()=>resolve(String(reader.result||""));reader.readAsDataURL(file);});
  const create=async()=>{
   if(busy)return;
   if(mode==="text"&&!prompt.trim()){setError("Describe the video first.");return;}
   if(mode==="image"&&!sourceFile){setError("Choose an image to animate.");return;}
-  if(sourceFile&&sourceFile.size>10*1024*1024){setError("Choose an image smaller than 10 MB.");return;}
-  setBusy(true);setProgress(0);setError("");setVideoUrl("");setStatus("Preparing scenes...");
-  let temporaryUrl="";
+  if(sourceFile&&sourceFile.size>5*1024*1024){setError("Choose an image smaller than 5 MB.");return;}
+  setBusy(true);setProgress(5);setError("");setVideoUrl("");setStatus("Preparing your request...");
   try{
-   let images:HTMLImageElement[]=[];
-   if(mode==="text"){
-    const shots=["wide establishing shot","medium shot with a different camera angle","close-up detail shot"];
-    setStatus("Generating 3 AI scenes in parallel...");
-    setProgress(5);
-    let completed=0;
-    const generated=await Promise.all(shots.map(async(shot,i)=>{
-     const result=await api("/api/image",{method:"POST",body:JSON.stringify({prompt:prompt.trim()+". Cinematic storyboard frame "+(i+1)+" of 3, "+shot+". Keep the same main subject, environment, color palette and visual style. No captions or text."})});
-     if(!result.url)throw new Error("The image model did not return scene "+(i+1)+".");
-     const image=await loadImage(result.url);
-     completed++;
-     setStatus("Loading AI scenes ("+completed+" of "+shots.length+")...");
-     setProgress(5+completed*7);
-     return image;
-    }));
-    images=generated;
-   }else{
-    temporaryUrl=URL.createObjectURL(sourceFile!);
-    images=[await loadImage(temporaryUrl)];
-   }
-   setStatus("Rendering video on this device...");
-   const result=await renderVideo(images,prompt.trim()||sourceFile?.name||"Image animation");
-   const url=URL.createObjectURL(result.blob);
-   setVideoType(result.mime);setVideoUrl(url);setProgress(100);setStatus("Video ready");
+   const image=mode==="image"&&sourceFile?await fileToDataUrl(sourceFile):"";
+   setStatus("Generating with LTX-2.5 Fast. This can take a few minutes...");
+   setProgress(15);
+   const result=await api("/api/video",{method:"POST",body:JSON.stringify({
+    prompt:prompt.trim()||(mode==="image"?"Animate the image with natural, coherent motion and a cinematic camera move.":""),
+    image,duration,resolution,fps:24,generateAudio
+   })});
+   if(!result.videoUrl)throw new Error("LTX finished without returning a video. Please try again.");
+   setProgress(100);setStatus("Video ready");setVideoUrl(result.videoUrl);
+   await loadVideos();
   }catch(e:any){setError(e.message||"Video generation failed.");setStatus("");}
-  finally{if(temporaryUrl)URL.revokeObjectURL(temporaryUrl);setBusy(false);}
+  finally{setBusy(false);}
  };
- const download=()=>{if(!videoUrl)return;const a=document.createElement("a");a.href=videoUrl;a.download="kvara-ai-video.webm";document.body.appendChild(a);a.click();a.remove();};
+ const download=(url:string,name:string)=>{
+  const a=document.createElement("a");a.href=url;a.download=name;a.target="_blank";a.rel="noreferrer";document.body.appendChild(a);a.click();a.remove();
+ };
  return <section className="studio video-studio">
   <div className="studioicon"><Video/></div>
-  <h1>KVARA AI Video Engine</h1>
-  <p>Create a short animated video without a paid video-generation API. Text mode creates AI storyboard images; image mode adds cinematic camera motion to your image.</p>
+  <h1>KVARA AI Video Studio</h1>
+  <p>Generate real AI videos with LTX-2.5 Fast. Create a video from a text prompt or animate an image, with synchronized audio when enabled.</p>
   <div className="video-mode"><button className={mode==="text"?"selected":""} onClick={()=>{setMode("text");setError("");}} disabled={busy}>Text to video</button><button className={mode==="image"?"selected":""} onClick={()=>{setMode("image");setError("");}} disabled={busy}>Image to video</button></div>
-  {mode==="text"?<textarea value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Describe a scene, character, setting, and camera style..."/>:<div className="video-upload"><label>Choose an image to animate<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e=>setSourceFile(e.target.files?.[0]||null)} disabled={busy}/></label>{sourceFile&&<small>{sourceFile.name} · {(sourceFile.size/1024/1024).toFixed(2)} MB</small>}</div>}
-  <label className="video-duration">Video duration <b>{duration} seconds</b><input type="range" min="4" max="12" step="2" value={duration} onChange={e=>setDuration(Number(e.target.value))} disabled={busy}/></label>
-  <button className="primary video-create" onClick={create} disabled={busy|| (mode==="text"?!prompt.trim():!sourceFile)}>{busy?<><Loader2 className="spin"/> {status||"Working..."}</>:"Create video"}</button>
-  {busy&&<div className="video-progress"><div><span>{status}</span><b>{progress}%</b></div><div className="video-progress-track"><i style={{width:progress+"%"}}/></div></div>}
+  <textarea value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder={mode==="text"?"Describe the scene, action, camera movement, lighting, and style...":"Describe how the uploaded image should move (optional)..."} disabled={busy}/>
+  {mode==="image"&&<div className="video-upload"><label>Choose an image to animate<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e=>setSourceFile(e.target.files?.[0]||null)} disabled={busy}/></label>{sourceFile&&<small>{sourceFile.name} · {(sourceFile.size/1024/1024).toFixed(2)} MB</small>}</div>}
+  <div className="video-controls">
+   <label className="video-duration">Duration <b>{duration} seconds</b><input type="range" min="6" max="20" step="2" value={duration} onChange={e=>setDuration(Number(e.target.value))} disabled={busy}/></label>
+   <label className="video-resolution">Resolution<select value={resolution} onChange={e=>setResolution(e.target.value)} disabled={busy}><option value="1280x720">720p · lower cost</option><option value="1920x1080">1080p · higher detail</option></select></label>
+  </div>
+  <label className="video-audio"><input type="checkbox" checked={generateAudio} onChange={e=>setGenerateAudio(e.target.checked)} disabled={busy}/> Generate synchronized audio</label>
+  <p className="video-cost-note">Estimated model cost: about ${estimatedCost} per video. The account owner should approve paid usage first.</p>
+  <label className="video-audio"><input type="checkbox" checked={billingApproved} onChange={e=>setBillingApproved(e.target.checked)} disabled={busy}/> I have the account owner’s permission to use paid video generation</label>
+  <button className="primary video-create" onClick={create} disabled={busy||!billingApproved||(mode==="text"?!prompt.trim():!sourceFile)}>{busy?<><Loader2 className="spin"/> {status||"Generating..."}</>:"Generate video"}</button>
+  {busy&&<div className="video-progress"><div><span>{status}</span><b>Rendering</b></div><div className="video-progress-track"><i style={{width:progress+"%"}}/></div></div>}
   {error&&<p className="error">{error}</p>}
-  {videoUrl&&<div className="video-result"><video src={videoUrl} controls playsInline/><div className="video-result-actions"><span>{videoType.replace("video/","").toUpperCase()} · {duration}s</span><button className="primary" onClick={download}><Download size={16}/> Download video</button></div></div>}
-  <canvas ref={canvasRef} className="video-render-canvas"/>
-  <small className="video-disclaimer">This free-mode engine animates AI-generated still scenes or uploaded images. It does not synthesize new motion between frames like a dedicated video diffusion model. Text mode uses your existing Cloudflare image-generation allowance.</small>
+  {videoUrl&&<div className="video-result"><video src={videoUrl} controls playsInline/><div className="video-result-actions"><span>MP4 · {duration}s · {resolution==="1280x720"?"720p":"1080p"}</span><button className="primary" onClick={()=>download(videoUrl,"kvara-ai-ltx-video.mp4")}><Download size={16}/> Download video</button></div></div>}
+  {videos.length>0&&<div className="video-history"><h3>Recent generations</h3>{videos.map((v:any)=><article className="video-history-item" key={v.id}><div className="video-history-meta"><b>{v.prompt||"Generated video"}</b><small>{v.status} · {v.createdAt||""}</small></div>{v.videoUrl&&<video src={v.videoUrl} controls playsInline/>}</article>)}</div>}
+  <small className="video-disclaimer">LTX-2.5 Fast is a paid, usage-based video model through Cloudflare Workers AI. 720p starts at about $0.09 per second; 1080p costs more. Check your Cloudflare AI usage and billing before generating.</small>
  </section>;
 }
 
