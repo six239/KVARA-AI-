@@ -27,6 +27,7 @@ async function auth(req: Request, env: Env): Promise<User|null> {
 function sessionCookie(token: string, maxAge: number) { return `kvara_session=${token}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAge}`; }
 async function body(req: Request) { try { return await req.json() as Record<string, any>; } catch { return {}; } }
 function id() { return crypto.randomUUID(); }
+function randomHex(size = 32) { return [...crypto.getRandomValues(new Uint8Array(size))].map(x=>x.toString(16).padStart(2,"0")).join(""); }
 function aiErrorText(error: unknown): string {
   if (error instanceof Error) return `${error.name}: ${error.message}`;
   try { return JSON.stringify(error); } catch { return String(error); }
@@ -151,6 +152,12 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response("{}",{headers:{"content-type":"application/json","Set-Cookie":sessionCookie("",0)}});
   }
   if (path === "/api/auth/me") { const user=await auth(req,env); return json({user}); }
+  const videoInputParts=path.split("/");
+  if(videoInputParts.length===5 && videoInputParts[1]==="api" && videoInputParts[2]==="video-input" && /^[a-f0-9-]{36}$/i.test(videoInputParts[3]) && /^[a-f0-9]{64}$/i.test(videoInputParts[4]) && method==="GET") {
+    const object=await env.FILES.get("video-inputs/"+videoInputParts[3]+"/"+videoInputParts[4]);
+    if(!object) return json({error:"Video reference image not found or expired."},404);
+    return new Response(object.body,{headers:{"content-type":object.httpMetadata?.contentType||"image/jpeg","cache-control":"no-store"}});
+  }
   const user=await auth(req,env);
   if (path === "/api/integrations" && method === "GET") {
     return json({cloudflareAI:true,fileStorage:true,webSearch:!!env.TAVILY_API_KEY,mcpServer:true});
@@ -229,31 +236,48 @@ async function route(req: Request, env: Env): Promise<Response> {
     } catch(e) { if (isAiContentFilterError(e)) return contentFilterResponse(); console.error("KVARA image generation failed", aiErrorText(e)); return json({error:"Image generation failed. Please try again with a different prompt.",code:"AI_PROVIDER_ERROR",retryable:true},502); }
   }
   if(path==="/api/video" && method==="POST") {
-    if (!env.REPLICATE_API_TOKEN) return json({error:"Video generation is not configured. Add the Replicate API token to this Worker."},503);
     const b=await body(req), prompt=String(b.prompt||"").trim().slice(0,3000), image=typeof b.image==="string"?b.image:"";
+    const duration=Number(b.duration||8), resolution=String(b.resolution||"1280x720"), fps=Number(b.fps||24), generateAudio=b.generateAudio!==false;
     if(!prompt) return json({error:"Enter a video description."},400);
-    if(image && (!/^data:image\/(png|jpeg|webp);base64,/i.test(image) || image.length>7*1024*1024)) return json({error:"Use a PNG, JPEG, or WebP image smaller than 5 MB."},400);
+    if(![6,8,10,12,14,16,18,20].includes(duration)) return json({error:"Choose a supported video duration from 6 to 20 seconds in 2-second steps."},400);
+    if(!["1280x720","1920x1080"].includes(resolution)) return json({error:"Choose 720p or 1080p resolution."},400);
+    if(fps!==24) return json({error:"This Video Studio currently supports 24 FPS."},400);
+    let imageKey="", jobId=id(), jobCreated=false;
     try {
-      const input:Record<string,unknown>={prompt,prompt_upsampling:false};
-      if(image) input.image=image;
-      const upstream=await fetch("https://api.replicate.com/v1/models/prunaai/p-video/predictions",{
-        method:"POST",
-        headers:{"Authorization":"Bearer "+env.REPLICATE_API_TOKEN,"Content-Type":"application/json","Prefer":"wait=1"},
-        body:JSON.stringify({input})
-      });
-      const prediction=await upstream.json() as any;
-      if(!upstream.ok || !prediction.id) {
-        console.error("Replicate video create failed",upstream.status);
-        return json({error:"Replicate could not start video generation. Check the model availability and account credits."},502);
+      const input:Record<string,unknown>={prompt,duration,resolution,fps,generate_audio:generateAudio};
+      if(image) {
+        const comma=image.indexOf(",");
+        const header=comma>=0?image.slice(0,comma).toLowerCase():"";
+        const encoded=comma>=0?image.slice(comma+1):"";
+        const mime=header==="data:image/png;base64"?"image/png":header==="data:image/jpeg;base64"?"image/jpeg":header==="data:image/webp;base64"?"image/webp":"";
+        if(!mime || image.length>7*1024*1024 || !/^[A-Za-z0-9+/=]+$/.test(encoded)) return json({error:"Use a PNG, JPEG, or WebP image smaller than 5 MB."},400);
+        const imageBytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+        if(imageBytes.length>5*1024*1024) return json({error:"Choose an image smaller than 5 MB."},413);
+        const inputId=id(), inputToken=randomHex(32);
+        imageKey="video-inputs/"+inputId+"/"+inputToken;
+        await env.FILES.put(imageKey,imageBytes,{httpMetadata:{contentType:mime}});
+        input.image_uri=new URL("/api/video-input/"+inputId+"/"+inputToken,req.url).toString();
       }
-      const jobId=id(), status=String(prediction.status||"starting");
-      const output=prediction.output;
-      const videoUrl=typeof output==="string"?output:Array.isArray(output)?output.find((v:any)=>typeof v==="string"&&/^https:\/\//.test(v))||null:typeof output?.url==="string"?output.url:typeof output?.video==="string"?output.video:null;
-      await env.DB.prepare("INSERT INTO video_jobs(id,user_id,replicate_id,prompt,status,output_url) VALUES(?,?,?,?,?,?)").bind(jobId,user!.id,String(prediction.id),prompt,status,videoUrl).run();
-      return json({id:jobId,status,videoUrl});
+      await env.DB.prepare("INSERT INTO video_jobs(id,user_id,replicate_id,prompt,status) VALUES(?,?,?,?,?)").bind(jobId,user!.id,"ltx:"+jobId,prompt,"processing").run();
+      jobCreated=true;
+      const generated=await env.AI.run("lightricks/ltx-2-5-fast",input) as any;
+      const videoSource=String(generated?.result?.video||generated?.video||"");
+      if(!videoSource.startsWith("https://")) throw new Error("LTX did not return a downloadable video URL.");
+      const videoResponse=await fetch(videoSource);
+      if(!videoResponse.ok || !videoResponse.body) throw new Error("The generated video could not be downloaded from the model provider.");
+      const outputKey="generated-videos/"+user!.id+"/"+jobId+".mp4";
+      await env.FILES.put(outputKey,videoResponse.body,{httpMetadata:{contentType:"video/mp4",cacheControl:"private, max-age=3600"}});
+      const videoUrl="/api/video-file/"+jobId;
+      await env.DB.prepare("UPDATE video_jobs SET status='succeeded',output_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(videoUrl,jobId,user!.id).run();
+      return json({id:jobId,status:"succeeded",videoUrl});
     } catch(error) {
-      console.error("KVARA video generation failed",aiErrorText(error));
-      return json({error:"Video generation could not be started. Please try again."},502);
+      const detail=aiErrorText(error);
+      if(jobCreated) await env.DB.prepare("UPDATE video_jobs SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(detail.slice(0,300),jobId,user!.id).run().catch(()=>{});
+      if(isAiContentFilterError(error)) return contentFilterResponse();
+      console.error("KVARA LTX video generation failed",detail);
+      return json({error:"LTX-2.5 video generation failed. Check Cloudflare Workers AI availability and billing, then try again."},502);
+    } finally {
+      if(imageKey) await env.FILES.delete(imageKey).catch(()=>{});
     }
   }
   if(path==="/api/videos" && method==="GET") {
@@ -265,6 +289,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     const job=await env.DB.prepare("SELECT id,replicate_id,status,output_url,error FROM video_jobs WHERE id=? AND user_id=?").bind(videoMatch[1],user!.id).first<{id:string,replicate_id:string,status:string,output_url:string|null,error:string|null}>();
     if(!job) return json({error:"Video job not found."},404);
     if(job.status==="succeeded" || job.status==="failed" || job.status==="canceled") return json({id:job.id,status:job.status,videoUrl:job.output_url,error:job.error});
+    if(job.replicate_id.startsWith("ltx:")) return json({id:job.id,status:job.status,videoUrl:job.output_url,error:job.error});
     if(!env.REPLICATE_API_TOKEN) return json({error:"Video generation is not configured."},503);
     try {
       const upstream=await fetch("https://api.replicate.com/v1/predictions/"+encodeURIComponent(job.replicate_id),{headers:{"Authorization":"Bearer "+env.REPLICATE_API_TOKEN}});
@@ -279,6 +304,12 @@ async function route(req: Request, env: Env): Promise<Response> {
       console.error("KVARA video status check failed",aiErrorText(error));
       return json({error:"Could not check video generation status. Please retry."},502);
     }
+  }
+  const videoFileParts=path.split("/");
+  if(videoFileParts.length===4 && videoFileParts[1]==="api" && videoFileParts[2]==="video-file" && /^[a-f0-9-]{36}$/i.test(videoFileParts[3]) && method==="GET") {
+    const object=await env.FILES.get("generated-videos/"+user!.id+"/"+videoFileParts[3]+".mp4");
+    if(!object) return json({error:"Generated video not found."},404);
+    return new Response(object.body,{headers:{"content-type":"video/mp4","cache-control":"private, max-age=3600","content-disposition":"inline; filename=kvara-ai-video.mp4"}});
   }
   if(path==="/api/files" && method==="GET") {
     const listed=await env.FILES.list({prefix:"uploads/"+user!.id+"/",limit:100});
