@@ -5,6 +5,8 @@ export interface Env {
   ASSETS: Fetcher;
   TAVILY_API_KEY?: string;
   REPLICATE_API_TOKEN?: string;
+  AGNES_API_KEY?: string;
+  AGNES_VIDEO_FREE_CONFIRMED?: string;
 }
 type User = { id: string; email: string };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -236,48 +238,41 @@ async function route(req: Request, env: Env): Promise<Response> {
     } catch(e) { if (isAiContentFilterError(e)) return contentFilterResponse(); console.error("KVARA image generation failed", aiErrorText(e)); return json({error:"Image generation failed. Please try again with a different prompt.",code:"AI_PROVIDER_ERROR",retryable:true},502); }
   }
   if(path==="/api/video" && method==="POST") {
+    if(env.AGNES_VIDEO_FREE_CONFIRMED!=="yes") return json({error:"Video generation is paused until the provider dashboard confirms this model is $0. No paid fallback is enabled."},503);
+    if(!env.AGNES_API_KEY) return json({error:"Free video generation is not configured yet. Add the AGNES_API_KEY Worker secret after confirming the free quota."},503);
     const b=await body(req), prompt=String(b.prompt||"").trim().slice(0,3000), image=typeof b.image==="string"?b.image:"";
-    const duration=Number(b.duration||8), resolution=String(b.resolution||"1280x720"), fps=Number(b.fps||24), generateAudio=b.generateAudio!==false;
+    const duration=Number(b.duration||8);
+    const aspectRatio=String(b.aspectRatio||"16:9");
+    const allowedRatios=["16:9","9:16","1:1","4:3","3:4","21:9"];
     if(!prompt) return json({error:"Enter a video description."},400);
-    if(![6,8,10,12,14,16,18,20].includes(duration)) return json({error:"Choose a supported video duration from 6 to 20 seconds in 2-second steps."},400);
-    if(!["1280x720","1920x1080"].includes(resolution)) return json({error:"Choose 720p or 1080p resolution."},400);
-    if(fps!==24) return json({error:"This Video Studio currently supports 24 FPS."},400);
-    let imageKey="", jobId=id(), jobCreated=false;
+    if(!Number.isInteger(duration) || duration<4 || duration>12) return json({error:"Choose a video duration from 4 to 12 seconds."},400);
+    if(!allowedRatios.includes(aspectRatio)) return json({error:"Choose a supported aspect ratio."},400);
+    const payload:Record<string,unknown>={model:"agnes-video-2.5-flash",prompt,mode:image?"keyframe":"text",seconds:String(duration),size:"720P",aspect_ratio:aspectRatio,n:1};
+    if(image) {
+      const comma=image.indexOf(",");
+      const header=comma>=0?image.slice(0,comma).toLowerCase():"";
+      const encoded=comma>=0?image.slice(comma+1):"";
+      const mime=header==="data:image/png;base64"||header==="data:image/jpeg;base64"||header==="data:image/webp;base64";
+      if(!mime || image.length>7*1024*1024 || !/^[A-Za-z0-9+/=]+$/.test(encoded)) return json({error:"Use a PNG, JPEG, or WebP image smaller than 5 MB."},400);
+      const imageBytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+      if(imageBytes.length>5*1024*1024) return json({error:"Choose an image smaller than 5 MB."},413);
+      payload.first_frame=image;
+    }
     try {
-      const input:Record<string,unknown>={prompt,duration,resolution,fps,generate_audio:generateAudio};
-      if(image) {
-        const comma=image.indexOf(",");
-        const header=comma>=0?image.slice(0,comma).toLowerCase():"";
-        const encoded=comma>=0?image.slice(comma+1):"";
-        const mime=header==="data:image/png;base64"?"image/png":header==="data:image/jpeg;base64"?"image/jpeg":header==="data:image/webp;base64"?"image/webp":"";
-        if(!mime || image.length>7*1024*1024 || !/^[A-Za-z0-9+/=]+$/.test(encoded)) return json({error:"Use a PNG, JPEG, or WebP image smaller than 5 MB."},400);
-        const imageBytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
-        if(imageBytes.length>5*1024*1024) return json({error:"Choose an image smaller than 5 MB."},413);
-        const inputId=id(), inputToken=randomHex(32);
-        imageKey="video-inputs/"+inputId+"/"+inputToken;
-        await env.FILES.put(imageKey,imageBytes,{httpMetadata:{contentType:mime}});
-        input.image_uri=new URL("/api/video-input/"+inputId+"/"+inputToken,req.url).toString();
+      const upstream=await fetch("https://apihub.agnes-ai.com/v1/videos",{method:"POST",headers:{"Authorization":"Bearer "+env.AGNES_API_KEY,"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      const providerData=await upstream.json().catch(()=>({})) as Record<string,any>;
+      if(!upstream.ok) {
+        const detail=String(providerData.error||providerData.message||"The video provider rejected the request.").slice(0,220);
+        return json({error:upstream.status===429?"The free video request limit has been reached. Wait before trying again.":detail},upstream.status===429?429:502);
       }
-      await env.DB.prepare("INSERT INTO video_jobs(id,user_id,replicate_id,prompt,status) VALUES(?,?,?,?,?)").bind(jobId,user!.id,"ltx:"+jobId,prompt,"processing").run();
-      jobCreated=true;
-      const generated=await env.AI.run("lightricks/ltx-2-5-fast",input) as any;
-      const videoSource=String(generated?.result?.video||generated?.video||"");
-      if(!videoSource.startsWith("https://")) throw new Error("LTX did not return a downloadable video URL.");
-      const videoResponse=await fetch(videoSource);
-      if(!videoResponse.ok || !videoResponse.body) throw new Error("The generated video could not be downloaded from the model provider.");
-      const outputKey="generated-videos/"+user!.id+"/"+jobId+".mp4";
-      await env.FILES.put(outputKey,videoResponse.body,{httpMetadata:{contentType:"video/mp4",cacheControl:"private, max-age=3600"}});
-      const videoUrl="/api/video-file/"+jobId;
-      await env.DB.prepare("UPDATE video_jobs SET status='succeeded',output_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(videoUrl,jobId,user!.id).run();
-      return json({id:jobId,status:"succeeded",videoUrl});
+      const videoId=String(providerData.video_id||providerData.data?.video_id||"");
+      if(!videoId) return json({error:"The video provider did not return a video_id. No job was saved."},502);
+      const jobId=id();
+      await env.DB.prepare("INSERT INTO video_jobs(id,user_id,replicate_id,prompt,status) VALUES(?,?,?,?,?)").bind(jobId,user!.id,"agnes:"+videoId,prompt,"processing").run();
+      return json({id:jobId,status:"processing"});
     } catch(error) {
-      const detail=aiErrorText(error);
-      if(jobCreated) await env.DB.prepare("UPDATE video_jobs SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(detail.slice(0,300),jobId,user!.id).run().catch(()=>{});
-      if(isAiContentFilterError(error)) return contentFilterResponse();
-      console.error("KVARA LTX video generation failed",detail);
-      return json({error:"LTX-2.5 video generation failed. Check Cloudflare Workers AI availability and billing, then try again."},502);
-    } finally {
-      if(imageKey) await env.FILES.delete(imageKey).catch(()=>{});
+      console.error("KVARA free video submission failed",aiErrorText(error));
+      return json({error:"Free video generation could not be reached. Please retry later."},502);
     }
   }
   if(path==="/api/videos" && method==="GET") {
@@ -289,6 +284,39 @@ async function route(req: Request, env: Env): Promise<Response> {
     const job=await env.DB.prepare("SELECT id,replicate_id,status,output_url,error FROM video_jobs WHERE id=? AND user_id=?").bind(videoMatch[1],user!.id).first<{id:string,replicate_id:string,status:string,output_url:string|null,error:string|null}>();
     if(!job) return json({error:"Video job not found."},404);
     if(job.status==="succeeded" || job.status==="failed" || job.status==="canceled") return json({id:job.id,status:job.status,videoUrl:job.output_url,error:job.error});
+    if(job.replicate_id.startsWith("agnes:")) {
+      if(!env.AGNES_API_KEY) return json({error:"The video provider key is not configured."},503);
+      const providerVideoId=job.replicate_id.slice("agnes:".length);
+      try {
+        const pollUrl=new URL("https://apihub.agnes-ai.com/agnesapi");
+        pollUrl.searchParams.set("video_id",providerVideoId);
+        pollUrl.searchParams.set("model_name","agnes-video-2.5-flash");
+        const upstream=await fetch(pollUrl.toString(),{headers:{"Authorization":"Bearer "+env.AGNES_API_KEY}});
+        const providerData=await upstream.json().catch(()=>({})) as Record<string,any>;
+        if(!upstream.ok) return json({error:upstream.status===429?"The free video status limit was reached. Please wait and retry.":"Could not check the video provider status."},upstream.status===429?429:502);
+        const providerStatus=String(providerData.status||"processing").toLowerCase();
+        if(["failed","error","cancelled","canceled"].includes(providerStatus)) {
+          const detail=String(providerData.error||providerData.message||"The video provider could not complete this video.").slice(0,240);
+          await env.DB.prepare("UPDATE video_jobs SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(detail,job.id,user!.id).run();
+          return json({id:job.id,status:"failed",error:detail});
+        }
+        if(["completed","succeeded","success","done"].includes(providerStatus)) {
+          const source=String(providerData.url||"");
+          if(!source.startsWith("https://")) throw new Error("The provider completed without a secure video URL.");
+          const videoResponse=await fetch(source);
+          if(!videoResponse.ok || !videoResponse.body) throw new Error("The completed video could not be downloaded.");
+          const outputKey="generated-videos/"+user!.id+"/"+job.id+".mp4";
+          await env.FILES.put(outputKey,videoResponse.body,{httpMetadata:{contentType:"video/mp4",cacheControl:"private, max-age=3600"}});
+          const videoUrl="/api/video-file/"+job.id;
+          await env.DB.prepare("UPDATE video_jobs SET status='succeeded',output_url=?,error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").bind(videoUrl,job.id,user!.id).run();
+          return json({id:job.id,status:"succeeded",videoUrl});
+        }
+        return json({id:job.id,status:"processing",videoUrl:null});
+      } catch(error) {
+        console.error("KVARA free video status check failed",aiErrorText(error));
+        return json({error:"Could not check this video yet. Please try again shortly."},502);
+      }
+    }
     if(job.replicate_id.startsWith("ltx:")) return json({id:job.id,status:job.status,videoUrl:job.output_url,error:job.error});
     if(!env.REPLICATE_API_TOKEN) return json({error:"Video generation is not configured."},503);
     try {
