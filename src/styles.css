@@ -197,3 +197,6 @@ header{height:52px;flex-shrink:0;padding:0 16px;gap:10px;font-size:13px}
 .theme-light .video-audio{color:#5b5069}
 .theme-light .video-history-item{background:#fff;border-color:#ddd4e9}
 @media(max-width:600px){.video-controls{grid-template-columns:1fr}.video-history-item video{max-height:220px}}
+
+.video-cost-note{width:100%;margin:0;color:#d6b98b;font-size:12px;line-height:1.5;text-align:center}
+.theme-light .video-cost-note{color:#8b5d20}
